@@ -1,4 +1,7 @@
-# XMeeting Notes
+# XMeeting Notes (versão aberta)
+
+> Versão para qualquer conta Google, pessoal ou de empresa. O código é o mesmo da versão da BI Machine
+> (repositório MarcusHaugg/XMeeting_Notes); muda só a configuração do login e onde as versões são publicadas.
 
 Gravador de reuniões para **Windows, macOS e Linux**, com login por qualquer conta Google.
 Você entra na reunião, clica em **Nova reunião**, toma notas enquanto ela acontece e, depois, tem o
@@ -177,7 +180,7 @@ Para gerar os instaladores dela: **Actions → Build XMeeting Notes → Run work
 ## Instalar
 
 Baixe o instalador do seu sistema em
-[github.com/MarcusHaugg/XMeeting_Notes/releases/latest](https://github.com/MarcusHaugg/XMeeting_Notes/releases/latest)
+[github.com/MarcusHaugg/XMeeting_Notes_Aberto/releases/latest](https://github.com/MarcusHaugg/XMeeting_Notes_Aberto/releases/latest)
 (ou na pasta do XMeeting no Google Drive da empresa). Só os arquivos da tabela abaixo; os "Source
 code" que o GitHub adiciona não instalam nada. Para testar sem publicar: aba **Actions** → última
 execução → **Artifacts**, ou `npm run dist` no próprio sistema.

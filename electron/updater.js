@@ -11,7 +11,7 @@ import { notifyUser } from './popup.js';
 // Tem que ser igual a "build.publish" no package.json (o workflow confere antes de gerar os
 // instaladores). Fica aqui porque o app instalado não leva a configuração do build, e no macOS
 // o electron-builder nem grava o app-update.yml.
-export const RELEASES_REPO = 'MarcusHaugg/XMeeting_Notes';
+export const RELEASES_REPO = 'MarcusHaugg/XMeeting_Notes_Aberto';
 
 const FIRST_CHECK_MS = 20_000; // deixa o app abrir antes
 const CHECK_EVERY_MS = 4 * 60 * 60_000;
