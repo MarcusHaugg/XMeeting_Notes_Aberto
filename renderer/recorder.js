@@ -1,5 +1,11 @@
 // Captura de áudio: microfone ("Você") e áudio do sistema ("Outros") em trilhas separadas.
-// O áudio do sistema vem do loopback do Windows, liberado pelo processo principal sem diálogo.
+// O áudio do sistema vem do "loopback" do Chromium, liberado pelo processo principal sem diálogo:
+//   - Windows: captura por processo (todos os programas menos o nosso), em qualquer saída de som.
+//   - macOS: CoreAudio Tap de todas as saídas; depende da permissão "Gravação de Tela e Áudio do
+//     Sistema" (sem ela a trilha nasce encerrada).
+//   - Linux: o Chromium só grava a saída PADRÃO; com fone a chamada costuma tocar em outra. Por
+//     isso o processo principal faz uma captura própria de todas as saídas (linux-capture.js).
+// O app mede o sinal de cada trilha durante a gravação e avisa quando o "Outros" fica mudo.
 (() => {
   const MIME = 'audio/webm;codecs=opus';
 
@@ -18,18 +24,36 @@
     let display = null;
     let systemTrack = null;
     let systemError = null;
-    try {
-      // O vídeo precisa continuar vivo para o Windows seguir entregando o áudio do sistema,
-      // então pedimos o mínimo possível (1 quadro/s, baixa resolução) e nunca o usamos.
-      display = await navigator.mediaDevices.getDisplayMedia({
-        video: { frameRate: { max: 1 }, width: { max: 320 }, height: { max: 240 } },
-        audio: true,
-      });
-      systemTrack = display.getAudioTracks()[0] ?? null;
-      if (!systemTrack) systemError = 'a captura não trouxe trilha de áudio';
-    } catch (err) {
-      systemError = `${err.name}: ${err.message}`;
-      console.warn('Áudio do sistema indisponível:', err);
+    let systemSource = 'none'; // 'loopback' | 'monitor' | 'none': de onde veio o áudio do sistema
+    // O vídeo precisa continuar vivo para o Windows seguir entregando o áudio do sistema,
+    // então pedimos o mínimo possível (1 quadro/s, baixa resolução) e nunca o usamos.
+    const video = { frameRate: { max: 1 }, width: { max: 320 }, height: { max: 240 } };
+    // restrictOwnAudio: o Electron troca "o que sai na saída padrão" por "o que todos os outros
+    // programas tocam". No Windows vira captura por processo, que ouve a chamada em QUALQUER saída
+    // (fone Bluetooth/USB que não é o padrão); no macOS, CoreAudio Tap de todas as saídas. O Linux
+    // não tem essa opção no Chromium (lá o app faz uma captura própria, no processo principal).
+    const attempts = window.api?.platform === 'linux' ? [true] : [{ restrictOwnAudio: true }, true];
+    for (const audio of attempts) {
+      try {
+        display = await navigator.mediaDevices.getDisplayMedia({ video, audio });
+        systemTrack = display.getAudioTracks()[0] ?? null;
+        // Sem a permissão do macOS a trilha já nasce encerrada e nunca entrega som.
+        if (systemTrack?.readyState === 'ended') {
+          systemTrack = null;
+          systemError = 'a trilha do sistema nasceu encerrada (permissão de áudio do sistema negada?)';
+        } else if (systemTrack) {
+          systemSource = 'loopback';
+          systemError = null;
+          break;
+        } else {
+          systemError = 'a captura não trouxe trilha de áudio';
+        }
+      } catch (err) {
+        systemError = `${err.name}: ${err.message}`;
+        console.warn('Áudio do sistema indisponível:', audio, err);
+      }
+      display?.getTracks().forEach((t) => t.stop());
+      display = null;
     }
 
     // Linux: se o loopback não veio, usa o "Monitor" do PulseAudio/PipeWire (o som que sai do PC).
@@ -42,7 +66,10 @@
             audio: { deviceId: { exact: monitor.deviceId }, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
           });
           systemTrack = stream.getAudioTracks()[0] ?? null;
-          if (systemTrack) systemError = null;
+          if (systemTrack) {
+            systemError = null;
+            systemSource = 'monitor';
+          }
         }
       } catch (err) {
         console.warn('Monitor de áudio indisponível:', err);
@@ -81,6 +108,7 @@
     return {
       hasMic: Boolean(mic),
       hasSystemAudio: Boolean(systemTrack),
+      systemSource,
       micError: micError ? `${micError.name}: ${micError.message}` : null,
       systemError,
       trackNames: tracks.map((t) => t.name),

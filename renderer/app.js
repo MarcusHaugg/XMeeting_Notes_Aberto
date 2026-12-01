@@ -60,11 +60,22 @@
   let notesTimer = null;
   let pendingNotes = null; // { id, notes }
 
-  function toast(message, kind = 'info', timeout = 6000) {
+  /** action (opcional): { label, onClick } vira um botão dentro do aviso. */
+  function toast(message, kind = 'info', timeout = 6000, action = null) {
     const el = document.createElement('div');
     el.className = `toast ${kind}`;
     el.textContent = message;
     el.title = 'Clique para fechar';
+    if (action) {
+      const btn = document.createElement('button');
+      btn.className = 'btn small toast-action';
+      btn.textContent = action.label;
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        action.onClick();
+      });
+      el.append(' ', btn);
+    }
     el.addEventListener('click', () => el.remove());
     $('#toasts').append(el);
     if (timeout) setTimeout(() => el.remove(), timeout);
@@ -243,6 +254,7 @@
             <button class="link-btn danger" data-action="delete">Excluir</button>
           </div>
           <div id="m-people" class="people" hidden></div>
+          <div id="m-audio-warning" class="notice" hidden></div>
           <div id="player" class="player" hidden></div>
         </header>
         <div class="tabs" role="tablist">
@@ -301,6 +313,12 @@
     const length = live ? 'gravando agora' : m.status === 'finalizing' ? 'salvando o áudio...' : fmtDuration(m.durationSec);
     el.textContent = [dayLabel(m.createdAt), timeLabel(m.createdAt), length, m.hasSystemAudio ? 'microfone + áudio do sistema' : 'só microfone'].join(' · ');
     const people = (m.calendarEvent?.attendees ?? []).filter((a) => !a.self).map((a) => a.name);
+    const warn = $('#m-audio-warning');
+    if (warn) {
+      const html = audioProblemNotice(m);
+      warn.hidden = !html;
+      warn.innerHTML = html;
+    }
     const pe = $('#m-people');
     pe.hidden = people.length === 0;
     pe.textContent = people.length
@@ -381,7 +399,7 @@
       const model = t.engineLabel ?? (t.engine === 'gemini' ? 'Gemini' : t.model ? 'Whisper (versão antiga)' : '');
       const rows = m.segments
         .map(
-          (s) => `<div class="seg ${s.track === 'mic' ? 'me' : 'them'}">
+          (s) => `<div class="seg ${s.track === 'mic' && s.speaker === 'Você' ? 'me' : 'them'} ${participantClass(s.speaker)}">
             <button class="ts" data-t="${s.start}" title="Ouvir a partir daqui">${fmtClock(s.start)}</button>
             <div class="seg-body"><span class="speaker">${esc(s.speaker)}</span><p>${esc(s.text)}</p></div>
           </div>`
@@ -556,14 +574,24 @@
     let capture = null;
     try {
       capture = await MNRecorder.startCapture();
-      const meta = await api.recording.start({ hasSystemAudio: capture.hasSystemAudio, eventId });
+      const meta = await api.recording.start({ hasSystemAudio: capture.hasSystemAudio, eventId, systemError: capture.systemError });
       capture.start((track, bytes) => api.recording.chunk(meta.id, track, bytes));
-      state.recording = { id: meta.id, startedAt: Date.now(), capture, stopping: false };
+      state.recording = {
+        id: meta.id,
+        startedAt: Date.now(),
+        capture,
+        stopping: false,
+        signal: newSignalStats(),
+        nativeSystem: Boolean(meta.nativeSystem), // Linux: captura própria de todas as saídas de som
+        nativeLevel: 0,
+      };
 
-      capture.onSystemEnded(() =>
-        toast('O áudio do sistema parou de ser capturado (o dispositivo de som mudou?). O microfone continua gravando.', 'warn', 0)
-      );
-      if (!capture.hasSystemAudio) toast('Gravando só o microfone: não consegui capturar o áudio do sistema.', 'warn', 0);
+      capture.onSystemEnded(() => {
+        if (!state.recording?.nativeSystem) {
+          toast('O áudio do sistema parou de ser capturado (o dispositivo de som mudou?). O microfone continua gravando.', 'warn', 0);
+        }
+      });
+      if (!capture.hasSystemAudio && !meta.nativeSystem) warnNoSystemAudio(meta);
       if (!capture.hasMic) toast('Gravando só o áudio do sistema: o microfone não está disponível.', 'warn', 0);
 
       document.title = '● Gravando — XMeeting Notes';
@@ -600,7 +628,7 @@
     }
     clearInterval(tickTimer);
     try {
-      await api.recording.stop(r.id);
+      await api.recording.stop(r.id, signalReport(r));
     } catch (err) {
       toast(`Erro ao salvar a gravação: ${err.message}`, 'error', 0);
     }
@@ -615,6 +643,79 @@
     if (!state.user) showLogin('Sua sessão terminou. Entre de novo para transcrever e resumir.');
   }
 
+  /** Uma cor por participante (Participante 1, 2, 3...), repetindo a cada 5. */
+  function participantClass(speaker) {
+    const n = /^Participante (\d+)$/.exec(speaker ?? '')?.[1];
+    return n ? `p${(Number(n) - 1) % 5}` : '';
+  }
+
+  /** Não deu para abrir o som da chamada: explica o que fazer em cada sistema. */
+  async function warnNoSystemAudio(meta) {
+    if (api.platform === 'darwin') {
+      toast(
+        'Não consigo gravar o som da chamada: o macOS não deu a permissão. Em Ajustes do Sistema → Privacidade e Segurança → "Gravação de Tela e Áudio do Sistema", ative o XMeeting Notes. Se ele já estiver ativo, selecione-o, clique em "−" e adicione de novo (o macOS esquece a permissão a cada atualização do app). Depois feche e abra o app.',
+        'warn',
+        0,
+        { label: 'Abrir Ajustes', onClick: () => api.recording.openPrivacy('screen') }
+      );
+    } else if (api.platform === 'linux') {
+      toast(
+        `Gravando só o microfone: não consegui capturar o som da chamada. ${meta?.captureInfo?.nativeProblem ?? ''}`.trim(),
+        'warn',
+        0
+      );
+    } else {
+      toast('Gravando só o microfone: não consegui capturar o áudio do sistema.', 'warn', 0);
+    }
+  }
+
+  // ------------------------------------------------------------ sinal de áudio da gravação
+  // A trilha do sistema pode abrir com sucesso e só entregar silêncio (visto no Linux). Medimos,
+  // a cada tick (120 ms), quanto tempo cada trilha teve som de verdade e o pico de volume.
+  const ACTIVE_LEVEL = 0.002;
+  const TICK_SEC = 0.12;
+  const newSignalStats = () => ({ mic: { peak: 0, active: 0 }, system: { peak: 0, active: 0 } });
+  function accumulateSignal(stats, levels) {
+    for (const name of ['mic', 'system']) {
+      const level = levels[name];
+      if (level === undefined) continue;
+      stats[name].peak = Math.max(stats[name].peak, level);
+      if (level > ACTIVE_LEVEL) stats[name].active++;
+    }
+  }
+  function signalReport(r) {
+    const has = (name) => r.capture.trackNames.includes(name) || (name === 'system' && r.nativeSystem);
+    const track = (name) => (has(name) ? { peak: r.signal[name].peak, activeSec: r.signal[name].active * TICK_SEC } : null);
+    const systemSource = r.capture.systemSource === 'none' && r.nativeSystem ? 'native' : r.capture.systemSource;
+    return { seconds: (Date.now() - r.startedAt) / 1000, systemSource, mic: track('mic'), system: track('system') };
+  }
+  /** O que fazer quando o "Outros" fica mudo: depende do sistema, porque a causa muda. */
+  function silentSystemHint() {
+    if (api.platform === 'linux') return 'não estou ouvindo as outras pessoas: a chamada está tocando em outra saída de áudio?';
+    if (api.platform === 'darwin') return 'não estou ouvindo as outras pessoas: o som da chamada está saindo pelo computador?';
+    return 'sem som do sistema: o Windows está no mudo?';
+  }
+  /** Mensagem (HTML) para a reunião que terminou sem captar uma das trilhas; '' se estava tudo bem. */
+  function audioProblemNotice(m) {
+    const platform = m.audioStats?.platform;
+    if (m.audioProblem === 'system-silent') {
+      const how =
+        platform === 'linux'
+          ? 'No Linux o app grava todas as saídas de som com o "parec". Confira se o pacote <b>pulseaudio-utils</b> está instalado (sudo apt install pulseaudio-utils) e se a chamada não estava no mudo.'
+          : platform === 'darwin'
+            ? 'No Mac isso acontece quando falta a permissão "Gravação de Tela e Áudio do Sistema" (Ajustes do Sistema → Privacidade e Segurança). Se o XMeeting Notes já aparece ativo lá, selecione-o, clique em "−", adicione de novo e reabra o app: o macOS esquece a permissão a cada atualização.'
+            : 'Confira se a chamada não estava no mudo e se o app estava atualizado.';
+      return `<b>Não captei o som das outras pessoas desta chamada</b>: só a sua voz foi gravada, então a transcrição vai mostrar só "Você". ${how}`;
+    }
+    if (m.audioProblem === 'mic-silent') {
+      return '<b>Não captei a sua voz</b> nesta reunião: só o som da chamada foi gravado. Confira se o microfone certo está selecionado no computador.';
+    }
+    if (m.audioProblem === 'all-silent') {
+      return '<b>Nenhuma das trilhas teve som</b> nesta gravação. Confira o microfone e a saída de áudio do computador.';
+    }
+    return '';
+  }
+
   function renderRecBar() {
     const bar = $('#rec-bar');
     const r = state.recording;
@@ -624,7 +725,7 @@
       return;
     }
     const meter = (name, label) =>
-      r.capture.trackNames.includes(name)
+      r.capture.trackNames.includes(name) || (name === 'system' && r.nativeSystem)
         ? `<span class="meter" title="${label}"><span class="meter-label">${label}</span><span class="meter-bar"><i data-level="${name}"></i></span></span>`
         : `<span class="meter off">${label}: sem áudio</span>`;
     bar.innerHTML = `
@@ -632,7 +733,7 @@
       <span class="rec-time" id="rec-time">00:00</span>
       ${meter('mic', 'Você')}
       ${meter('system', 'Outros')}
-      <span id="rec-hint" class="rec-hint" hidden>sem som do sistema: o Windows está no mudo?</span>
+      <span id="rec-hint" class="rec-hint" hidden>${esc(silentSystemHint())}</span>
       <button class="btn small" data-rec="open">Abrir notas</button>
       <button class="btn small stop" data-rec="stop">■ Parar</button>`;
     bar.hidden = false;
@@ -644,14 +745,17 @@
     const time = $('#rec-time');
     if (time) time.textContent = fmtClock((Date.now() - r.startedAt) / 1000);
     const levels = r.capture.levels();
+    // Linux: a captura própria (todas as saídas de som) chega pelo processo principal.
+    if (r.nativeSystem) levels.system = Math.max(levels.system ?? 0, r.nativeLevel);
     for (const [name, level] of Object.entries(levels)) {
       const el = document.querySelector(`[data-level="${name}"]`);
       if (el) el.style.width = `${Math.min(100, Math.sqrt(level) * 260)}%`;
     }
-    // Com o Windows no mudo, o áudio do sistema chega como silêncio absoluto: avisa em vez de gravar metade da reunião.
+    accumulateSignal(r.signal, levels);
+    // Sem som do sistema (mudo, saída de áudio errada...): avisa em vez de gravar metade da reunião.
     if ((levels.system ?? 0) > 0.0005) r.systemSignalSeen = true;
     const hint = $('#rec-hint');
-    if (hint) hint.hidden = !(r.capture.hasSystemAudio && !r.systemSignalSeen && Date.now() - r.startedAt > 20_000);
+    if (hint) hint.hidden = !((r.capture.hasSystemAudio || r.nativeSystem) && !r.systemSignalSeen && Date.now() - r.startedAt > 20_000);
   }
 
   // ------------------------------------------------------------ configurações
@@ -660,7 +764,7 @@
     'local-fast': 'No seu computador, sem custo e sem enviar nada. Transcreve 1 h de reunião em poucos minutos. Pode errar mais nomes e palavras difíceis.',
     'local-quality':
       'No seu computador, sem custo e sem enviar nada. Erra menos, mas demora bem mais: cerca de metade da duração da reunião num computador recente, e mais em computadores antigos. Recomendado quando a precisão importa.',
-    gemini: 'Na nuvem do Google: rápida e precisa, e pode separar os participantes da chamada. Só os trechos com fala são enviados, e apagados de lá depois.',
+    gemini: 'Na nuvem do Google: rápida e precisa. Só os trechos com fala são enviados, e apagados de lá depois.',
     openai: 'Na nuvem da OpenAI: rápida e precisa. Só os trechos com fala são enviados. Custa cerca de US$ 0,27 por hora de reunião, na conta da chave.',
   };
   const KEY_INFO = {
@@ -724,21 +828,18 @@
           : t.problem
             ? '<div class="choice-status warn">Precisa da chave em "Chaves de IA", abaixo</div>'
             : '<div class="choice-status ok">Chave conectada</div>';
-        const diarize =
-          t.key === 'gemini'
-            ? `<label class="check"><input type="checkbox" data-setting="diarize" ${s.diarize ? 'checked' : ''}>
-                 <span>Separar os participantes da chamada (experimental: com 3 ou mais pessoas pode trocar quem falou)</span></label>`
-            : '';
         return `<label class="choice${t.problem ? ' disabled' : ''}">
             <input type="radio" name="transcriber" value="${t.key}" ${s.transcriber === t.key ? 'checked' : ''} ${t.problem ? 'disabled' : ''}>
             <span>
               <div class="choice-title">${esc(t.label)}${t.key === 'local-fast' ? ' <span class="badge">padrão</span>' : ''}</div>
               <div class="choice-desc">${esc(ENGINE_INFO[t.key] ?? '')}</div>
-              ${status}${diarize}
+              ${status}
             </span>
           </label>`;
       })
-      .join('');
+      .join('') +
+      `<label class="check diarize-option"><input type="checkbox" data-setting="diarize" ${s.diarize ? 'checked' : ''}>
+         <span><b>Separar os participantes pela voz</b> (Participante 1, 2, 3...). Feito no seu computador, com qualquer opção acima; na primeira vez baixa um modelo de 35 MB. Vozes muito parecidas numa ligação ruim podem ficar como uma pessoa só.</span></label>`;
 
     // Resumo
     $('#set-summarizer').innerHTML = opts.summarizers
@@ -1113,6 +1214,9 @@
     else showLogin('Sua sessão terminou. Entre de novo para continuar.');
   });
   api.on('recording:force-stop', () => stopRecording());
+  api.on('rec:system-level', (level) => {
+    if (state.recording) state.recording.nativeLevel = Number(level) || 0;
+  });
   api.on('update:changed', (u) => {
     state.update = u;
     renderUpdate();
@@ -1192,6 +1296,8 @@
     info.rawSystemBytes = stopProbe ? await stopProbe() : null;
     info.systemDiagnostics = r.capture.systemDiagnostics();
     info.perSecond = perSecond;
+    info.signal = signalReport(r);
+    info.systemSource = r.capture.systemSource;
     await stopRecording();
     return info;
   };

@@ -8,6 +8,14 @@ const sec = (s) => Math.round((s * 1000) / 30); // segundos → frames de 30 ms
 const MIN_SPEECH_FRAMES = sec(0.25);
 const MERGE_GAP_FRAMES = sec(1.2); // pausas naturais de até ~1,2 s ficam como estão
 const PAD_FRAMES = sec(0.4); // folga generosa: não corta o começo/fim das palavras
+
+// Limiar de volume (RMS, 0 a 1) para um frame contar como fala. O normal é 0,006 (-44 dB), mas o
+// "Outros" às vezes chega bem baixinho (visto numa gravação no Linux); com um piso fixo ele era
+// descartado inteiro e a transcrição saía só com "Você". Por isso o limiar acompanha o volume da
+// própria trilha: 10% (-20 dB) do nível da fala dela, nunca acima de 0,006 nem abaixo de 0,0015.
+const THRESHOLD_MAX = 0.006;
+const THRESHOLD_MIN = 0.0015; // ~ -56 dB
+const THRESHOLD_SPEECH_RATIO = 0.1;
 // O Gemini Transcribe aceita até 30 min por pedido com horário por palavra; acima disso
 // descarta o resto sem avisar. 25 min deixa margem.
 export const MAX_CHUNK_SECONDS = 25 * 60;
@@ -32,7 +40,9 @@ function speechRegions(rms) {
   const n = rms.length;
   const sorted = Float32Array.from(rms).sort();
   const noiseFloor = sorted[Math.floor(n * 0.1)] || 0;
-  const threshold = Math.max(noiseFloor * 3, 0.006);
+  const speechLevel = sorted[Math.floor(n * 0.95)] || 0;
+  const relative = Math.min(THRESHOLD_MAX, Math.max(THRESHOLD_MIN, speechLevel * THRESHOLD_SPEECH_RATIO));
+  const threshold = Math.max(noiseFloor * 3, relative); // ruído de fundo constante continua sendo ignorado
 
   const runs = [];
   let start = -1;
@@ -59,27 +69,49 @@ function speechRegions(rms) {
   return regions;
 }
 
+/** Trechos com fala da trilha inteira, em frames de 30 ms: [[início, fim], ...]. */
+export function speechParts(pcm) {
+  const rms = frameRms(pcm);
+  return rms.length ? speechRegions(rms) : [];
+}
+
+/** Quantos segundos de fala (ou som parecido) a trilha tem. 0 para silêncio ou ruído constante. */
+export function speechSeconds(pcm) {
+  const rms = frameRms(pcm);
+  if (rms.length === 0) return 0;
+  return (speechRegions(rms).reduce((sum, [a, b]) => sum + (b - a), 0) * FRAME) / SAMPLE_RATE;
+}
+
 /**
  * Planeja as partes enviadas ao Gemini: os silêncios longos são removidos (não se paga
  * por eles) e os trechos com fala são colados em partes de até MAX_CHUNK_SECONDS.
  * Devolve [[[inicio, fim], ...], ...]: cada parte é uma lista de trechos (em frames).
  */
-export function planChunks(pcm, maxSeconds = MAX_CHUNK_SECONDS) {
+export function planChunks(pcm, maxSeconds = MAX_CHUNK_SECONDS, cuts = []) {
   const rms = frameRms(pcm);
   if (rms.length === 0) return [];
   const max = sec(maxSeconds);
+  // cuts (segundos): onde a pessoa que fala muda. Uma parte nunca atravessa um corte, para cada
+  // parte ter uma pessoa só (a OpenAI devolve só o texto, sem dizer quem falou).
+  const cutFrames = cuts.map((c) => Math.round((c * SAMPLE_RATE) / FRAME)).sort((x, y) => x - y);
+  let nextCut = 0;
   const chunks = [];
   let current = [];
   let length = 0;
   for (const region of speechRegions(rms)) {
     let [a, b] = region;
     while (a < b) {
+      while (nextCut < cutFrames.length && cutFrames[nextCut] <= a) {
+        nextCut++;
+        if (length > 0) length = max; // fecha a parte atual
+      }
       if (length >= max) {
         chunks.push(current);
         current = [];
         length = 0;
       }
-      const take = Math.min(b - a, max - length);
+      const limit = nextCut < cutFrames.length ? Math.min(b, cutFrames[nextCut]) : b;
+      const take = Math.min(limit - a, max - length);
       current.push([a, a + take]);
       length += take;
       a += take;
@@ -125,6 +157,8 @@ export function windowTimeMapper(parts) {
   };
 }
 
+const MAX_GAIN = 24; // ~27 dB: dá para uma fala a -45 dB chegar a um nível que o Gemini entende
+
 /** Monta o áudio de uma parte (trechos colados) e sobe o volume de falas baixas. */
 export function chunkPcm(pcm, parts) {
   let peak = 0;
@@ -132,7 +166,7 @@ export function chunkPcm(pcm, parts) {
     for (let i = a * FRAME; i < b * FRAME && i < pcm.length; i++) peak = Math.max(peak, Math.abs(pcm[i]));
   }
   const p = peak / 32768;
-  const gain = p > 0 && p < 0.3 ? Math.min(8, 0.5 / p) : 1;
+  const gain = p > 0 && p < 0.3 ? Math.min(MAX_GAIN, 0.5 / p) : 1; // falas fracas sobem até ~0,5 do máximo
   const out = new Int16Array(windowFrames(parts) * FRAME);
   let o = 0;
   for (const [a, b] of parts) {
